@@ -175,8 +175,8 @@ fn text_to_columns_keeps_a_py_piece_as_text() {
     s.execute("cell.set", json!({"cell": "A1", "input": "'=PY(\"x\");7"})).unwrap();
     assert_eq!(super::v(&s, "A1"), Value::text("=PY(\"x\");7"));
     s.execute("data.textToColumns", json!({"range": "A1", "delimiters": [";"]})).unwrap();
-    // The default text qualifier takes the quotes away, as in Excel.
-    assert_eq!(super::v(&s, "A1"), Value::text("=PY(x)"), "the piece is kept, not cleared");
+    // A quote in the middle of a field is kept, as in Excel.
+    assert_eq!(super::v(&s, "A1"), Value::text("=PY(\"x\")"), "the piece is kept, not cleared");
     assert_eq!(code(&s, 0, "A1"), None, "and it is not a Python cell");
     assert_eq!(super::v(&s, "B1"), Value::Number(7.0));
 }
@@ -244,7 +244,7 @@ fn a_macro_counts_python_code_as_data_and_a_blocked_spill_as_no_write() {
         let data = vec![Value::Number(5.0), Value::Number(6.0)];
         let value = Value::Array(Arc::new(gridcraft_core::Array::new(2, 1, data).unwrap()));
         Arc::make_mut(cell.py.as_mut().unwrap()).output =
-            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true });
+            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true, ..Default::default() });
     }
     s.execute("formulas.calculateNow", json!({})).unwrap();
     assert_eq!(super::v(&s, "J3"), Value::Number(6.0));
@@ -340,7 +340,7 @@ fn unmerging_lets_a_blocked_python_result_spill_again() {
         let cell = wb.sheet_mut(0).unwrap().cells.get_mut(CellRef::parse("A1").unwrap()).unwrap();
         let value = Value::Array(Arc::new(gridcraft_core::Array::new(2, 1, vec![Value::Number(5.0), Value::Number(6.0)]).unwrap()));
         Arc::make_mut(cell.py.as_mut().unwrap()).output =
-            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true });
+            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true, ..Default::default() });
     }
     s.execute("formulas.calculateNow", json!({})).unwrap();
     assert_eq!(super::v(&s, "A2"), Value::Number(6.0));
@@ -382,7 +382,7 @@ pub(super) fn spill_with_a_reader() -> crate::Session {
         let cell = wb.sheet_mut(0).unwrap().cells.get_mut(CellRef::parse("A1").unwrap()).unwrap();
         let value = Value::Array(Arc::new(gridcraft_core::Array::new(2, 1, vec![Value::Number(5.0), Value::Number(6.0)]).unwrap()));
         Arc::make_mut(cell.py.as_mut().unwrap()).output =
-            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true });
+            Some(gridcraft_model::PyOutput { value, type_name: "list".into(), preview: String::new(), convertible: true, ..Default::default() });
     }
     s.execute("formulas.calculateNow", json!({})).unwrap();
     s.execute("cell.set", json!({"cell": "B1", "input": "=SUM(A2)"})).unwrap();
@@ -529,4 +529,44 @@ fn python_code_with_an_empty_value_counts_as_content() {
     plant_empty(&mut s, "T1");
     s.execute("edit.copy", json!({"range": "T1"})).unwrap();
     assert!(s.execute("edit.paste", json!({"at": "R2"})).is_err_and(|e| e.to_string().contains("part of an array")));
+}
+
+/// Renaming a defined name or a table renames it in Python cells' `xl()` references too.
+#[test]
+fn xl_references_follow_name_and_table_renames() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1:B3", "values": [["k", "v"], ["a", 1], ["b", 2]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B3"})).unwrap();
+    let table = s.doc().unwrap().wb.sheets[0].tables[0].name.clone();
+    s.execute("formulas.defineName", json!({"name": "Opts", "refersTo": "=Sheet1!$A$2:$A$3"})).unwrap();
+    plant(&mut s, 0, "E1", &format!("a = xl(\"Opts\")\nb = xl(\"{table}[v]\")"));
+    s.execute("formulas.defineName", json!({"name": "Choices", "oldName": "Opts", "refersTo": "=Sheet1!$A$2:$A$3"})).unwrap();
+    assert_eq!(code(&s, 0, "E1").as_deref(), Some(format!("a = xl(\"Choices\")\nb = xl(\"{table}[v]\")").as_str()));
+    s.execute("table.rename", json!({"table": table, "name": "Data"})).unwrap();
+    assert_eq!(code(&s, 0, "E1").as_deref(), Some("a = xl(\"Choices\")\nb = xl(\"Data[v]\")"));
+}
+
+#[test]
+fn a_python_cell_is_not_a_trend_source() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A2", "input": "2"})).unwrap();
+    plant(&mut s, 0, "A1", "1");
+    let offered = |s: &Session, growth: bool| {
+        let r = |a: &str| gridcraft_core::RangeRef::parse(a).unwrap();
+        crate::fill::trend_applies(&s.doc().unwrap().wb, 0, r("A1:A2"), r("A1:A5"), growth)
+    };
+    assert!(!offered(&s, false) && !offered(&s, true));
+}
+
+#[test]
+fn inserting_a_link_without_text_preserves_an_empty_python_cell() {
+    let mut s = s();
+    plant_empty(&mut s, "A1");
+    s.execute("insert.link", json!({"cell": "A1", "target": "https://example.org"})).unwrap();
+    assert_eq!(code(&s, 0, "A1"), Some("x = 1".into()));
+    let d = s.doc().unwrap();
+    let sh = d.wb.sheet(0).unwrap();
+    let at = CellRef::parse("A1").unwrap();
+    assert_eq!(sh.value(at), Value::Empty);
+    assert_eq!(sh.hyperlinks.get(&at).map(|link| link.target.as_str()), Some("https://example.org"));
 }

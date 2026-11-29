@@ -4,9 +4,10 @@
 use std::fmt::Write as _;
 
 use gridcraft_model::{PhoneticProps, PhoneticRun, PhoneticString};
-use quick_xml::Reader;
-use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::reader::Config;
+use quick_xml::{NsReader, Reader, XmlVersion};
 
 use crate::IoError;
 
@@ -180,12 +181,17 @@ fn local(name: &[u8]) -> String {
     String::from_utf8_lossy(n).into_owned()
 }
 
-fn start_el(e: &BytesStart<'_>) -> El {
+pub(crate) fn start_el(e: &BytesStart<'_>) -> El {
+    start_el_with(e, |_| true)
+}
+
+/// [`start_el`], with only the attributes whose names `keep` takes.
+fn start_el_with(e: &BytesStart<'_>, keep: impl Fn(&[u8]) -> bool) -> El {
     let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
     for a in e.attributes().with_checks(false).flatten() {
         let key = a.key.as_ref();
         // Namespace declarations carry no data for us.
-        if key == b"xmlns" || key.starts_with(b"xmlns:") {
+        if key == b"xmlns" || key.starts_with(b"xmlns:") || !keep(key) {
             continue;
         }
         let v = match a.normalized_value(XmlVersion::Explicit1_0) {
@@ -242,15 +248,74 @@ pub fn first_start(xml: &[u8], local_name: &str) -> Option<El> {
 /// tree.
 pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Result<(), IoError>) -> Result<El, IoError> {
     let data = to_utf8(xml);
-    let mut reader = Reader::from_reader(data.as_ref());
-    {
-        let cfg = reader.config_mut();
-        cfg.check_end_names = false;
-        cfg.allow_unmatched_ends = true;
-        cfg.allow_dangling_amp = true;
-        cfg.trim_text_start = false;
-        cfg.trim_text_end = false;
+    let bytes: &[u8] = &data;
+    let mut reader = Reader::from_reader(bytes);
+    tolerant(reader.config_mut());
+    build(&mut reader, split, cb)
+}
+
+/// [`parse_streaming`] for a part whose format lets other vocabularies in: the tree holds only
+/// elements in `namespace`, each with only its unprefixed attributes, so an element or attribute of
+/// another namespace is never taken for one with the same local name. What such an element holds is
+/// left out with it. A root in another namespace leaves nothing, which is an error.
+pub fn parse_streaming_in(xml: &[u8], namespace: &str, split: &[&str], cb: &mut dyn FnMut(El) -> Result<(), IoError>) -> Result<El, IoError> {
+    let data = to_utf8(xml);
+    let bytes: &[u8] = &data;
+    let mut reader = NsReader::from_reader(bytes);
+    tolerant(reader.config_mut());
+    build(&mut InNamespace { reader, namespace: namespace.as_bytes() }, split, cb)
+}
+
+/// How a whole part is read: damage is kept to where it is.
+fn tolerant(cfg: &mut Config) {
+    cfg.check_end_names = false;
+    cfg.allow_unmatched_ends = true;
+    cfg.allow_dangling_amp = true;
+    cfg.trim_text_start = false;
+    cfg.trim_text_end = false;
+}
+
+/// What [`build`] reads a part through.
+trait Source {
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, IoError>;
+    /// Whether the tree leaves out this element and what it holds.
+    fn leaves_out(&self, e: &BytesStart<'_>) -> bool;
+    fn element(&self, e: &BytesStart<'_>) -> El;
+}
+
+impl Source for Reader<&[u8]> {
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, IoError> {
+        self.read_event_into(buf).map_err(|e| IoError::Xml(format!("{e} at byte {}", self.buffer_position())))
     }
+    fn leaves_out(&self, _: &BytesStart<'_>) -> bool {
+        false
+    }
+    fn element(&self, e: &BytesStart<'_>) -> El {
+        start_el(e)
+    }
+}
+
+/// One namespace's elements of a part. `namespace` is compared as the file spells it: the XML
+/// namespaces specification compares names as strings, with no normalising.
+struct InNamespace<'a> {
+    reader: NsReader<&'a [u8]>,
+    namespace: &'a [u8],
+}
+
+impl Source for InNamespace<'_> {
+    fn next_event<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>, IoError> {
+        self.reader.read_event_into(buf).map_err(|e| IoError::Xml(format!("{e} at byte {}", self.reader.buffer_position())))
+    }
+    fn leaves_out(&self, e: &BytesStart<'_>) -> bool {
+        !matches!(self.reader.resolver().resolve_element(e.name()).0, ResolveResult::Bound(Namespace(n)) if n == self.namespace)
+    }
+    fn element(&self, e: &BytesStart<'_>) -> El {
+        // An unprefixed attribute has no namespace; a prefixed one belongs to its prefix's.
+        start_el_with(e, |key| !key.contains(&b':'))
+    }
+}
+
+fn build<S: Source>(source: &mut S, split: &[&str], cb: &mut dyn FnMut(El) -> Result<(), IoError>) -> Result<El, IoError> {
     let mut stack: Vec<El> = Vec::new();
     let mut root: Option<El> = None;
     let mut buf = Vec::new();
@@ -295,18 +360,33 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
         }
         Ok(())
     }
+    // Open elements of one `source` leaves out. They count towards the depth limit like any others.
+    let mut left_out = 0usize;
     loop {
-        let ev = reader.read_event_into(&mut buf).map_err(|e| IoError::Xml(format!("{e} at byte {}", reader.buffer_position())))?;
+        let ev = source.next_event(&mut buf)?;
+        if left_out > 0 {
+            match ev {
+                Event::Start(_) if stack.len() + left_out >= MAX_DEPTH => return Err(IoError::Xml("XML nested too deeply".into())),
+                Event::Start(_) => left_out += 1,
+                Event::End(_) => left_out -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+            continue;
+        }
         match ev {
+            Event::Start(e) if source.leaves_out(&e) => left_out = 1,
+            Event::Empty(e) if source.leaves_out(&e) => {}
             Event::Start(e) => {
                 if stack.len() >= MAX_DEPTH {
                     return Err(IoError::Xml("XML nested too deeply".into()));
                 }
-                stack.push(start_el(&e));
+                stack.push(source.element(&e));
                 kept_at_start.push(kept);
             }
             Event::Empty(e) => {
-                let el = start_el(&e);
+                let el = source.element(&e);
                 finish(&mut stack, &mut root, el, split, cb, &mut kept, None)?;
             }
             Event::End(_) => {
@@ -359,31 +439,10 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
 
 // ---------------------------------------------------------------- writing helpers
 
-/// Escapes text content.
-pub fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    push_esc(&mut o, s);
-    o
-}
-
-/// Appends [`esc`]`(s)` to `o`.
-pub fn push_esc(o: &mut String, s: &str) {
-    if s.bytes().all(|b| matches!(b, b'\t' | b'\n' | 0x20..=0x7E) && !matches!(b, b'&' | b'<' | b'>')) {
-        o.push_str(s);
-        return;
-    }
-    o.reserve(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '\r' => o.push_str("&#13;"),
-            c if is_xml_char(c) => o.push(c),
-            _ => {}
-        }
-    }
-}
+// XML escaping and SpreadsheetML strings are shared; phonetic/model mapping stays here.
+pub use craft_xml::{esc, esc_attr};
+#[cfg(test)]
+use craft_xml::{is_xml_char, push_esc};
 
 /// Appends `n` in decimal.
 pub fn push_u64(o: &mut String, mut n: u64) {
@@ -405,7 +464,8 @@ pub fn push_u64(o: &mut String, mut n: u64) {
 }
 
 /// Appends the `A1`-style text of `c` ([`gridcraft_core::CellRef::a1`]).
-pub fn push_a1(o: &mut String, c: gridcraft_core::CellRef) {
+#[cfg(test)]
+fn push_a1(o: &mut String, c: gridcraft_core::CellRef) {
     let mut letters = [0u8; 8];
     let mut i = letters.len();
     let mut n = u64::from(c.col) + 1;
@@ -422,93 +482,8 @@ pub fn push_a1(o: &mut String, c: gridcraft_core::CellRef) {
     push_u64(o, u64::from(c.row) + 1);
 }
 
-/// Escapes an attribute value (double-quoted).
-pub fn esc_attr(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\n' => o.push_str("&#10;"),
-            '\r' => o.push_str("&#13;"),
-            '\t' => o.push_str("&#9;"),
-            c if is_xml_char(c) => o.push(c),
-            _ => {}
-        }
-    }
-    o
-}
-
-fn is_xml_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
-}
-
-/// ST_Xstring encoding for cell text: characters XML can't carry and carriage returns become
-/// `_xHHHH_`, and literal `_xHHHH_` sequences are protected with `_x005F_`. The result still needs
-/// [`esc`].
-pub fn encode_xstring(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '_' && looks_like_escape(&chars, i) {
-            o.push_str("_x005F_");
-        } else if !is_xml_char(c) || (c.is_control() && !matches!(c, '\t' | '\n')) {
-            o.push_str(&format!("_x{:04X}_", c as u32 & 0xFFFF));
-        } else {
-            o.push(c);
-        }
-    }
-    o
-}
-
-fn looks_like_escape(chars: &[char], i: usize) -> bool {
-    chars.get(i + 1) == Some(&'x') && chars.get(i + 6) == Some(&'_') && (i + 2..i + 6).all(|k| chars.get(k).is_some_and(char::is_ascii_hexdigit))
-}
-
-fn escape_unit(chars: &[char], i: usize) -> Option<u32> {
-    let hex: String = chars.get(i + 2..i + 6)?.iter().collect();
-    u32::from_str_radix(&hex, 16).ok()
-}
-
-/// The character for a high surrogate escape at `i` (value `high`) followed directly by a low surrogate escape.
-fn surrogate_pair(chars: &[char], i: usize, high: u32) -> Option<char> {
-    if !(0xD800..=0xDBFF).contains(&high) || chars.get(i + 7) != Some(&'_') || !looks_like_escape(chars, i + 7) {
-        return None;
-    }
-    let low = escape_unit(chars, i + 7).filter(|l| (0xDC00..=0xDFFF).contains(l))?;
-    char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
-}
-
-/// Inverse of [`encode_xstring`].
-pub fn decode_xstring(s: &str) -> String {
-    if !s.contains("_x") {
-        return s.to_string();
-    }
-    let chars: Vec<char> = s.chars().collect();
-    let mut o = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '_' && looks_like_escape(&chars, i) {
-            let unit = escape_unit(&chars, i);
-            if let Some(ch) = unit.and_then(char::from_u32) {
-                o.push(ch);
-                i += 7;
-                continue;
-            }
-            // A high surrogate escape followed by a low surrogate escape is one UTF-16 pair.
-            if let Some(ch) = unit.and_then(|high| surrogate_pair(&chars, i, high)) {
-                o.push(ch);
-                i += 14;
-                continue;
-            }
-        }
-        o.push(chars[i]);
-        i += 1;
-    }
-    o
-}
+// Existing call sites and regression coverage use the production shared codec.
+pub use craft_xlsx::{decode_xstring, encode_xstring};
 
 /// `<t>` element with `xml:space="preserve"` when needed.
 pub fn t_el(s: &str) -> String {
@@ -803,5 +778,46 @@ mod tests {
         assert_eq!(num(-3.0), "-3");
         assert_eq!(num(1.5e20), "1.5E20");
         assert_eq!("1.5E20".parse::<f64>().unwrap(), 1.5e20);
+    }
+}
+
+#[cfg(test)]
+mod shared_escape_parity {
+    use super::*;
+    #[test]
+    fn xml_content_and_attributes_preserve_grid_bytes() {
+        let value = "&<>\"'\t\n\r\0\u{1f}\u{fffe}\u{ffff}é😀";
+        assert_eq!(esc(value), "&amp;&lt;&gt;\"'\t\n&#13;é😀");
+        assert_eq!(esc_attr(value), "&amp;&lt;&gt;&quot;'&#9;&#10;&#13;é😀");
+        let mut appended = "prefix:".to_owned();
+        push_esc(&mut appended, value);
+        assert_eq!(appended, format!("prefix:{}", esc(value)));
+        assert_eq!(esc("plain ASCII\t\n"), "plain ASCII\t\n");
+        assert_eq!(decode_xstring(&encode_xstring("_x000D_\r\0😀")), "_x000D_\r\0😀");
+    }
+}
+
+#[cfg(test)]
+mod shared_xstring_parity {
+    use super::*;
+
+    #[test]
+    fn xstring_preserves_controls_unicode_and_literal_escapes() {
+        // XML-invalid scalars, C1 controls and literal escapes survive save/reopen.
+        for c in (0..=0xffff).filter_map(char::from_u32) {
+            let text = format!("left{c}right_x0041_");
+            assert_eq!(decode_xstring(&encode_xstring(&text)), text);
+        }
+        for (encoded, decoded) in [
+            ("_x005F_x000D_", "_x000D_"),
+            ("_xD83D__xDE00_", "😀"),
+            ("_xD83D__x0041_", "_xD83D_A"),
+            ("_xD83D__x005F_xDE00_", "_xD83D__xDE00_"),
+            ("_X0041_", "_X0041_"),
+            ("_xZZZZ_", "_xZZZZ_"),
+        ] {
+            assert_eq!(decode_xstring(encoded), decoded);
+        }
+        assert_eq!(encode_xstring("\r\n\t\0"), "_x000D_\n\t_x0000_");
     }
 }

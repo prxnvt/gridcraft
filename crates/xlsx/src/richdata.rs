@@ -1,11 +1,11 @@
 //! Static in-cell PNG/JPEG images, from the public MS-XLSX rich-data schemas.
 //! `vm` and metadata type IDs are one-based; every subsequent table index is zero-based.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use gridcraft_model::CellPicture;
+use gridcraft_model::{CellPicture, Workbook};
 
 use crate::IoError;
 use crate::package::{Rel, normalize};
@@ -24,6 +24,18 @@ const MAX_PIXELS: u64 = 16_000_000;
 
 /// Header dimensions bound decode allocations in consumers. Full decoding is left to the UI.
 fn image_type(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    image_header(data).map(|(_, _, mime, ext)| (mime, ext))
+}
+
+/// The pixels across and down and the MIME type of bytes that can be a cell picture.
+pub(crate) fn picture_size(data: &[u8]) -> Option<(u32, u32, &'static str)> {
+    if data.len() as u64 > MAX_IMAGE {
+        return None;
+    }
+    image_header(data).map(|(width, height, mime, _)| (width, height, mime))
+}
+
+fn image_header(data: &[u8]) -> Option<(u32, u32, &'static str, &'static str)> {
     let dimensions = if data.len() >= 33 && data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(8..16)? == b"\0\0\0\rIHDR" {
         let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
         let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
@@ -34,7 +46,7 @@ fn image_type(data: &[u8]) -> Option<(&'static str, &'static str)> {
         None
     };
     let (w, h, mime, ext) = dimensions?;
-    (w > 0 && h > 0 && w <= 8192 && h <= 8192 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some((mime, ext))
+    (w > 0 && h > 0 && w <= 8192 && h <= 8192 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then_some((w, h, mime, ext))
 }
 
 fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -142,13 +154,22 @@ pub fn read(cx: &mut Ctx<'_>, workbook_rels: &[Rel]) -> Result<Vec<Option<Arc<Ce
     let Some(image_rel_list) = read_xml(cx, &image_rels_path, "richValueRels")? else { return Ok(vec![]) };
     let image_rels = cx.pkg.rels(&image_rels_path)?;
     let structures = entries(cx, &structures, "s")?;
+    // Each structure's key layout, worked out once: every value would otherwise walk its
+    // structure's keys again. Only local-image structures matter here.
+    let layouts: Vec<Option<Layout>> = structures.iter().map(|s| Layout::of(s)).collect();
     let image_rel_list = entries(cx, &image_rel_list, "rel")?;
+    // Relationships by id, a repeated id recorded as invalid (`None`), so a value's lookup is
+    // one probe rather than a scan of the whole table for duplicates.
+    let mut rels_by_id: HashMap<&str, Option<&Rel>> = HashMap::new();
+    for rel in &image_rels {
+        rels_by_id.entry(rel.id.as_str()).and_modify(|r| *r = None).or_insert(Some(rel));
+    }
     let values = entries(cx, &data, "rv")?;
     let mut pictures = Vec::with_capacity(values.len());
     let mut cache = HashMap::new();
     let mut total = 0usize;
     for value in values {
-        let picture = read_value(cx, value, &structures, &image_rel_list, &image_rels, &mut cache, &mut total)?;
+        let picture = read_value(cx, value, &layouts, &image_rel_list, &rels_by_id, &mut cache, &mut total)?;
         if picture.is_none() {
             cx.warn("some rich values are unsupported or malformed; their scalar fallbacks were retained (cell pictures may be missing)");
         }
@@ -188,43 +209,56 @@ pub fn read(cx: &mut Ctx<'_>, workbook_rels: &[Rel]) -> Result<Vec<Option<Arc<Ce
         .collect())
 }
 
+/// Where a `_localImage` structure keeps the values a picture needs.
+struct Layout {
+    keys: usize,
+    /// Index of the one `_rvRel:LocalImageIdentifier` key of type `i`, if exactly one.
+    image: Option<usize>,
+    /// Index of the one `Text` key of type `s`, if exactly one.
+    text: Option<usize>,
+}
+
+impl Layout {
+    fn of(structure: &El) -> Option<Layout> {
+        if structure.attr("t") != Some("_localImage") {
+            return None;
+        }
+        let keys: Vec<&El> = structure.kids("k").collect();
+        let one = |name: &str, ty: &str| {
+            let mut matches = keys.iter().enumerate().filter(|(_, k)| k.attr("n") == Some(name));
+            let (i, key) = matches.next()?;
+            (matches.next().is_none() && key.attr("t") == Some(ty)).then_some(i)
+        };
+        Some(Layout { keys: keys.len(), image: one("_rvRel:LocalImageIdentifier", "i"), text: one("Text", "s") })
+    }
+}
+
 fn read_value(
     cx: &mut Ctx<'_>,
     value: &El,
-    structures: &[&El],
+    layouts: &[Option<Layout>],
     image_rel_list: &[&El],
-    image_rels: &[Rel],
+    rels_by_id: &HashMap<&str, Option<&Rel>>,
     cache: &mut HashMap<(String, String), Arc<CellPicture>>,
     total: &mut usize,
 ) -> Result<Option<Arc<CellPicture>>, IoError> {
-    let Some(structure) = value.attr_u32("s").and_then(|n| structures.get(n as usize)) else { return Ok(None) };
-    if structure.attr("t") != Some("_localImage") {
-        return Ok(None);
-    }
-    let keys: Vec<_> = structure.kids("k").collect();
+    let Some(Some(layout)) = value.attr_u32("s").and_then(|n| layouts.get(n as usize)) else { return Ok(None) };
     let values: Vec<_> = value.kids("v").collect();
-    if keys.len() != values.len() {
+    if layout.keys != values.len() {
         return Ok(None);
     }
-    let lookup = |name: &str, ty: &str| {
-        let mut matches = keys.iter().zip(&values).filter(|(k, _)| k.attr("n") == Some(name));
-        let (key, value) = matches.next()?;
-        (matches.next().is_none() && key.attr("t") == Some(ty)).then_some(value.text.as_str())
-    };
-    let Some(rel_id) = lookup("_rvRel:LocalImageIdentifier", "i")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .and_then(|n| image_rel_list.get(n))
-        .and_then(|rel| rel.attr("id"))
+    let lookup = |slot: Option<usize>| slot.and_then(|i| values.get(i)).map(|v| v.text.as_str());
+    let Some(rel_id) =
+        lookup(layout.image).and_then(|v| v.trim().parse::<usize>().ok()).and_then(|n| image_rel_list.get(n)).and_then(|rel| rel.attr("id"))
     else {
         return Ok(None);
     };
-    let mut matches = image_rels.iter().filter(|rel| rel.id == rel_id);
-    let Some(rel) = matches.next() else { return Ok(None) };
-    if matches.next().is_some() || rel.kind != "image" || rel.external {
+    let Some(found) = rels_by_id.get(rel_id) else { return Ok(None) };
+    let Some(rel) = found.filter(|rel| rel.kind == "image" && !rel.external) else {
         cx.warn("a cell picture has an external or invalid image relationship; kept its scalar fallback");
         return Ok(None);
-    }
-    let alt = lookup("Text", "s").unwrap_or("").to_string();
+    };
+    let alt = lookup(layout.text).unwrap_or("").to_string();
     let key = (normalize(&rel.target), alt.clone());
     if let Some(picture) = cache.get(&key) {
         return Ok(Some(picture.clone()));
@@ -259,11 +293,37 @@ fn read_value(
 pub struct PicturesOut {
     pictures: Vec<Arc<CellPicture>>,
     indices: HashMap<*const CellPicture, u32>,
+    /// Bytes and rich values Python cells may still take ([`PicturesOut::python_index`]).
+    python_bytes: usize,
+    python_records: usize,
 }
 
 impl PicturesOut {
     pub fn is_empty(&self) -> bool {
         self.pictures.is_empty()
+    }
+    /// Leaves the workbook's plain cell pictures the room the limits below give them, whatever Python
+    /// cells come first: a save fails when a plain picture doesn't fit, as it has nowhere else to go.
+    pub fn keep_room_for_plain_pictures(&mut self, wb: &Workbook) {
+        let mut seen = HashSet::new();
+        let plain = wb.sheets.iter().flat_map(|s| s.cell_pictures.values()).filter(|p| seen.insert(Arc::as_ptr(p)));
+        let bytes = plain.fold(0usize, |n, p| n.saturating_add(p.data.len()));
+        self.python_bytes = MAX_IMAGES_TOTAL.saturating_sub(bytes);
+        self.python_records = MAX_RECORDS.saturating_sub(seen.len());
+    }
+    /// The rich value of a Python cell's picture. `None` when it doesn't fit: such a cell loses nothing,
+    /// as its companion picture holds the picture, and it never fails a save.
+    pub fn python_index(&mut self, picture: &Arc<CellPicture>) -> Option<u32> {
+        if let Some(index) = self.indices.get(&Arc::as_ptr(picture)) {
+            return Some(*index);
+        }
+        let size = picture.data.len();
+        if picture_size(&picture.data).is_none() || size > self.python_bytes || self.python_records == 0 {
+            return None;
+        }
+        self.python_bytes -= size;
+        self.python_records -= 1;
+        Some(self.index(picture))
     }
     pub fn index(&mut self, picture: &Arc<CellPicture>) -> u32 {
         let key = Arc::as_ptr(picture);
@@ -294,9 +354,13 @@ pub fn write(out: &mut Out, workbook_rels: &mut Rels) -> Result<(), IoError> {
         }
         let (mime, ext) = image_type(&picture.data)
             .ok_or_else(|| IoError::Format("cell pictures must be PNG/JPEG with at most 8192 pixels per side and 16 million pixels".into()))?;
-        let image_name = format!("cellImage{}.{}", i + 1, ext);
         out.default_type(ext, mime);
-        out.part(&format!("xl/media/{image_name}"), None, picture.data.clone());
+        // A Python cell's companion picture holds the same bytes, and they are stored once.
+        let image_name = out.find_image(ext, &picture.data).unwrap_or_else(|| {
+            let name = format!("cellImage{}.{}", i + 1, ext);
+            out.part(&format!("xl/media/{name}"), None, picture.data.clone());
+            name
+        });
         let rid = image_rels.add("image", &format!("../media/{image_name}"));
         let _ = write!(rel_list, "<rel r:id=\"{rid}\"/>");
         let _ = write!(data, "<rv s=\"0\"><v>{i}</v><v>5</v><v>{}</v></rv>", esc(&picture.alt));
